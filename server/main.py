@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
+from datetime import date, timedelta
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
@@ -101,24 +102,36 @@ class BacklogItem(BaseModel):
     priority: str
     has_purchase_order: Optional[bool] = False
 
-class PurchaseOrder(BaseModel):
-    id: str
-    backlog_item_id: str
-    supplier_name: str
+class PurchaseOrderLine(BaseModel):
+    item_sku: str
     quantity: int
     unit_cost: float
-    expected_delivery_date: str
+
+class PurchaseOrder(BaseModel):
+    """One submitted order with one or more item lines."""
+    id: str
+    supplier_name: str
     status: str
     created_date: str
+    expected_delivery_date: str
+    items: List[PurchaseOrderLine]
+    # Derived on read, not stored: sum of quantity * unit_cost over all lines.
+    total_value: float = 0.0
+    # Derived on read: days from created_date to expected_delivery_date.
+    lead_time_days: Optional[int] = None
+    # Set when the order was placed against a backlog item.
+    backlog_item_id: Optional[str] = None
     notes: Optional[str] = None
 
 class CreatePurchaseOrderRequest(BaseModel):
-    backlog_item_id: str
-    supplier_name: str
-    quantity: int
-    unit_cost: float
-    expected_delivery_date: str
+    supplier_name: str = "Default Supplier"
+    items: List[PurchaseOrderLine]
+    backlog_item_id: Optional[str] = None
+    # Optional: when omitted the server sets created_date + DEFAULT_LEAD_TIME_DAYS.
+    expected_delivery_date: Optional[str] = None
     notes: Optional[str] = None
+
+DEFAULT_LEAD_TIME_DAYS = 14
 
 # API endpoints
 @app.get("/")
@@ -173,8 +186,12 @@ def get_backlog():
     result = []
     for item in backlog_items:
         item_dict = dict(item)
-        # Check if this backlog item has a purchase order
-        has_po = any(po["backlog_item_id"] == item["id"] for po in purchase_orders)
+        # A backlog item counts as ordered if a PO references it by id, or lists its SKU as a line.
+        has_po = any(
+            po.get("backlog_item_id") == item["id"]
+            or any(line["item_sku"] == item["item_sku"] for line in po["items"])
+            for po in purchase_orders
+        )
         item_dict["has_purchase_order"] = has_po
         result.append(item_dict)
     return result
@@ -303,6 +320,57 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+def _with_derived(po: dict) -> dict:
+    """Return a copy of a PO with total_value and lead_time_days computed from stored fields."""
+    result = dict(po)
+    result["total_value"] = round(sum(l["quantity"] * l["unit_cost"] for l in po["items"]), 2)
+    created = date.fromisoformat(po["created_date"])
+    expected = date.fromisoformat(po["expected_delivery_date"])
+    result["lead_time_days"] = (expected - created).days
+    return result
+
+@app.get("/api/purchase-orders", response_model=List[PurchaseOrder])
+def list_purchase_orders():
+    """List all purchase orders, newest first"""
+    return [_with_derived(po) for po in reversed(purchase_orders)]
+
+@app.post("/api/purchase-orders", response_model=PurchaseOrder, status_code=201)
+def create_purchase_order(request: CreatePurchaseOrderRequest):
+    """Submit one purchase order containing one or more item lines"""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="items must contain at least one line")
+    for line in request.items:
+        if line.quantity <= 0:
+            raise HTTPException(status_code=400, detail=f"quantity for {line.item_sku} must be greater than 0")
+        if line.unit_cost < 0:
+            raise HTTPException(status_code=400, detail=f"unit_cost for {line.item_sku} cannot be negative")
+        if not any(i["sku"] == line.item_sku for i in inventory_items):
+            raise HTTPException(status_code=404, detail=f"SKU {line.item_sku} not found")
+    if request.backlog_item_id and not any(b["id"] == request.backlog_item_id for b in backlog_items):
+        raise HTTPException(status_code=404, detail=f"Backlog item {request.backlog_item_id} not found")
+
+    created = date.today()
+    # Default the delivery date so lead time is always defined for the Orders view.
+    expected = request.expected_delivery_date or (created + timedelta(days=DEFAULT_LEAD_TIME_DAYS)).isoformat()
+    try:
+        date.fromisoformat(expected)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="expected_delivery_date must be YYYY-MM-DD")
+
+    new_po = {
+        "id": f"PO-{len(purchase_orders) + 1:04d}",
+        "supplier_name": request.supplier_name,
+        "status": "Submitted",
+        "created_date": created.isoformat(),
+        "expected_delivery_date": expected,
+        "items": [line.model_dump() for line in request.items],
+        "backlog_item_id": request.backlog_item_id,
+        "notes": request.notes,
+    }
+    # Appended to the shared in-memory list; lost on restart, like all other data.
+    purchase_orders.append(new_po)
+    return _with_derived(new_po)
 
 if __name__ == "__main__":
     import uvicorn

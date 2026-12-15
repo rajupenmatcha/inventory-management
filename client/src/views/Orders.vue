@@ -75,6 +75,46 @@
         </div>
       </div>
     </div>
+
+    <div class="card submitted-orders">
+        <div class="card-header">
+          <h3 class="card-title">Submitted Orders ({{ purchaseOrders.length }})</h3>
+        </div>
+        <div v-if="poLoading" class="loading">{{ t('common.loading') }}</div>
+        <div v-else-if="poError" class="error">{{ poError }}</div>
+        <div v-else-if="purchaseOrders.length === 0" class="empty-state">No submitted orders yet.</div>
+        <div v-else class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>PO ID</th>
+                <th>Items</th>
+                <th>Supplier</th>
+                <th>Total</th>
+                <th>Created</th>
+                <th>Expected Delivery</th>
+                <th>Lead Time (days)</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="po in purchaseOrders" :key="po.id">
+                <td><strong>{{ po.id }}</strong></td>
+                <td :title="formatPoSkus(po)">
+                  {{ (po.items || []).length }}
+                  <div class="po-skus">{{ formatPoSkus(po) }}</div>
+                </td>
+                <td>{{ po.supplier_name }}</td>
+                <td><strong>{{ formatPoTotal(po.total_value) }}</strong></td>
+                <td>{{ formatPoDate(po.created_date) }}</td>
+                <td>{{ formatPoDate(po.expected_delivery_date) }}</td>
+                <td>{{ po.lead_time_days }}</td>
+                <td><span class="badge info">{{ po.status }}</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
   </div>
 </template>
 
@@ -95,6 +135,39 @@ export default {
     const loading = ref(true)
     const error = ref(null)
     const orders = ref([])
+
+    // Submitted purchase orders (independent of page filters)
+    const purchaseOrders = ref([])
+    const poLoading = ref(true)
+    const poError = ref(null)
+
+    const loadPurchaseOrders = async () => {
+      try {
+        poLoading.value = true
+        poError.value = null
+        purchaseOrders.value = await api.getPurchaseOrders()
+      } catch (err) {
+        poError.value = 'Failed to load submitted orders: ' + err.message
+      } finally {
+        poLoading.value = false
+      }
+    }
+
+    const formatPoDate = (dateString) => {
+      if (!dateString) return '-'
+      const d = new Date(dateString)
+      if (isNaN(d.getTime())) return '-'
+      return d.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+    }
+
+    // SKUs of all lines on a purchase order, e.g. "A-1, B-2"
+    const formatPoSkus = (po) => (po.items || []).map(i => i.item_sku).join(', ')
+
+    const formatPoTotal = (value) => {
+      const n = Number(value)
+      if (!Number.isFinite(n)) return '-'
+      return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    }
 
     // Use shared filters
     const {
@@ -153,13 +226,22 @@ export default {
       })
     }
 
-    onMounted(loadOrders)
+    onMounted(() => {
+      loadOrders()
+      loadPurchaseOrders()
+    })
 
     return {
       t,
       loading,
       error,
       orders,
+      purchaseOrders,
+      poLoading,
+      poError,
+      formatPoDate,
+      formatPoSkus,
+      formatPoTotal,
       getOrdersByStatus,
       getOrderStatusClass,
       formatDate,
@@ -274,6 +356,21 @@ export default {
 
 .item-meta {
   font-size: 0.813rem;
+  color: #64748b;
+}
+
+.submitted-orders {
+  margin-top: 1.5rem;
+}
+
+.empty-state {
+  padding: 2rem;
+  text-align: center;
+  color: #64748b;
+}
+
+.po-skus {
+  font-size: 0.75rem;
   color: #64748b;
 }
 </style>
